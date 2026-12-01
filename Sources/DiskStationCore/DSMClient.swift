@@ -1,0 +1,174 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public struct DSMClient {
+    private struct APIInfo: Decodable {
+        let path: String
+        let minVersion: Int
+        let maxVersion: Int
+    }
+
+    private struct Login: Decodable {
+        let sid: String
+    }
+
+    private struct Empty: Decodable {}
+
+    private struct Response<Payload: Decodable>: Decodable {
+        struct Failure: Decodable { let code: Int }
+        let success: Bool
+        let data: Payload?
+        let error: Failure?
+    }
+
+    public struct Session {
+        fileprivate let endpoint: URL
+        fileprivate let version: Int
+        fileprivate let sid: String
+    }
+
+    public enum ClientError: LocalizedError {
+        case invalidServer, invalidResponse, unsupportedAuth
+        case http(Int), dsm(Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidServer:
+                return "Enter a DSM HTTPS address, such as https://nas.example.net:5001."
+            case .invalidResponse:
+                return "DSM returned an unexpected response. Check the server address and port."
+            case .unsupportedAuth:
+                return "This DSM server does not advertise a supported login API."
+            case .http(let status):
+                return "DSM returned HTTP \(status). Check the server address and port."
+            case .dsm(400):
+                return "DSM rejected the account name or password."
+            case .dsm(401):
+                return "This DSM account is disabled."
+            case .dsm(402):
+                return "DSM denied access for this account."
+            case .dsm(403):
+                return "DSM requires a one-time code. Enter it and sign in again."
+            case .dsm(404):
+                return "DSM rejected the one-time code."
+            case .dsm(let code):
+                return "DSM returned error \(code)."
+            }
+        }
+    }
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private let transport: URLSession
+    private static let authAPI = "SYNO.API.Auth"
+    private static let sessionName = "SynologyWake"
+
+    public init() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
+        transport = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    init(transport: URLSession) {
+        self.transport = transport
+    }
+
+    public func signIn(server: String, account: String, password: String, code: String) async throws -> Session {
+        let root = try Self.serverURL(server)
+        let infoURL = root.appendingPathComponent("webapi").appendingPathComponent("query.cgi")
+        guard var query = URLComponents(url: infoURL, resolvingAgainstBaseURL: false) else {
+            throw ClientError.invalidServer
+        }
+        query.queryItems = [
+            URLQueryItem(name: "api", value: "SYNO.API.Info"),
+            URLQueryItem(name: "version", value: "1"),
+            URLQueryItem(name: "method", value: "query"),
+            URLQueryItem(name: "query", value: Self.authAPI)
+        ]
+        guard let url = query.url else { throw ClientError.invalidServer }
+        let catalog: Response<[String: APIInfo]> = try await request(URLRequest(url: url))
+        guard let api = catalog.data?[Self.authAPI],
+              api.minVersion > 0,
+              min(api.maxVersion, 6) >= max(api.minVersion, 3),
+              api.path.range(of: #"^[A-Za-z0-9_-]+\.cgi$"#, options: .regularExpression) != nil else {
+            throw ClientError.unsupportedAuth
+        }
+
+        let version = min(api.maxVersion, 6)
+        let endpoint = root.appendingPathComponent("webapi").appendingPathComponent(api.path)
+        var fields = [
+            ("api", Self.authAPI), ("version", String(version)), ("method", "login"),
+            ("session", Self.sessionName), ("format", "sid"),
+            ("account", account), ("passwd", password)
+        ]
+        if !code.isEmpty { fields.append(("otp_code", code)) }
+
+        let login: Response<Login> = try await request(Self.formRequest(endpoint, fields: fields))
+        guard let sid = login.data?.sid, !sid.isEmpty else { throw ClientError.invalidResponse }
+        return Session(endpoint: endpoint, version: version, sid: sid)
+    }
+
+    public func signOut(_ session: Session) async throws {
+        let fields = [
+            ("api", Self.authAPI), ("version", String(session.version)), ("method", "logout"),
+            ("session", Self.sessionName), ("_sid", session.sid)
+        ]
+        let _: Response<Empty> = try await request(Self.formRequest(session.endpoint, fields: fields))
+    }
+
+    private static func serverURL(_ input: String) throws -> URL {
+        guard let components = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              let url = components.url else {
+            throw ClientError.invalidServer
+        }
+        if let port = components.port, !(1...65535).contains(port) {
+            throw ClientError.invalidServer
+        }
+        return url
+    }
+
+    private static func formRequest(_ url: URL, fields: [(String, String)]) -> URLRequest {
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let body = fields.map { name, value in
+            name + "=" + (value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? "")
+        }.joined(separator: "&")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(body.utf8)
+        return request
+    }
+
+    private func request<Payload: Decodable>(_ request: URLRequest) async throws -> Response<Payload> {
+        let (data, response) = try await transport.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ClientError.invalidResponse }
+        guard (200..<300).contains(http.statusCode) else { throw ClientError.http(http.statusCode) }
+        guard let result = try? JSONDecoder().decode(Response<Payload>.self, from: data) else {
+            throw ClientError.invalidResponse
+        }
+        if !result.success {
+            guard let code = result.error?.code else { throw ClientError.invalidResponse }
+            throw ClientError.dsm(code)
+        }
+        return result
+    }
+}
