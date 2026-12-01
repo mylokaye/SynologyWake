@@ -4,7 +4,7 @@ A macOS menu bar utility for signing in to a Synology DiskStation and waking it 
 
 ## Run on a Mac
 
-Use macOS 14 or later with the Xcode command line tools installed. From the checkout, run:
+Use macOS 14 or later and the Xcode command line tools with Swift 6 or later. To build with native menu bar support on macOS 27, use the macOS 27 SDK. From the checkout, run:
 
 ```sh
 ./script/build_and_run.sh
@@ -15,7 +15,9 @@ Open the external drive icon in the menu bar. The script stages the app at `dist
 ## Connect and wake
 
 - **Allow Local Network access.** On macOS 15 or later, open the Synology Wake menu and allow access when macOS asks. The address fields appear once access is available. If you previously declined, enable Synology Wake in **System Settings → Privacy & Security → Local Network**, then open the menu again or click **Check Again**.
-- **Sign in to DSM.** Enter the DSM HTTPS address, for example `https://nas.example.net:5001`, your account name, and your password. Enter a one-time code if your account requires one. The address should match a certificate trusted by macOS. The app saves the address and account name. The password, one-time code, and DSM session stay in memory.
+- **Sign in to DSM.** Enter the DiskStation IP or a DSM HTTPS URL, along with your account name and password. For a bare IP, the app checks DSM's default HTTPS port, `5001`, and fills in a verified login URL. It can discover a hostname from the DSM certificate when HTTPS verifies at that hostname and it connects directly to the entered IP. If verification fails, enter the trusted DSM HTTPS URL or retry the check. After sign-in, the app saves the password to macOS Keychain for that server and account. It fills the password in the next time that server and account are selected. The DSM address and account name are saved in app settings. One-time codes and DSM sessions stay in memory.
+- **Check whether the DiskStation is online.** The app checks the configured DSM port every 15 seconds while its menu is open. When the port responds, the app shows **Online** and hides **Wake DiskStation**.
+- **Sign out of DSM.** Open the **Signed in** pill’s menu and choose **Sign Out** to return to the setup controls.
 - **Wake the DiskStation.** Enable Wake-on-LAN for the wired LAN port in DSM under **Control Panel → Hardware & Power → General**, if your model supports it. Enter that port’s MAC address. Leave the broadcast address at `255.255.255.255` or enter your subnet’s broadcast address, such as `192.168.1.255` on a `192.168.1.0/24` network. Keep the NAS connected to power and Ethernet and put your Mac on the same local network.
 - Click **Wake DiskStation**, then give the NAS time to start before signing in. Wake-on-LAN works without a DSM session. The app reports when it sends the UDP packet on port 9. Check DSM sign-in to confirm the DiskStation is responding.
 

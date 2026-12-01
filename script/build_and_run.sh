@@ -19,17 +19,20 @@ app_name="SynologyWake"
 bundle_id="com.mylokaye.SynologyWake"
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bundle="$root_dir/dist/$app_name.app"
-contents="$bundle/Contents"
-binary="$contents/MacOS/$app_name"
+binary="$bundle/Contents/MacOS/$app_name"
 
 cd "$root_dir"
 pkill -x "$app_name" >/dev/null 2>&1 || true
 
 swift build --product "$app_name"
 build_binary="$(swift build --show-bin-path)/$app_name"
-mkdir -p "$contents/MacOS"
-cp "$build_binary" "$binary"
-chmod +x "$binary"
+staging="$(mktemp -d "${TMPDIR:-/tmp}/SynologyWake-build.XXXXXX")"
+trap 'find "$staging" -depth -delete' EXIT
+staged_bundle="$staging/$app_name.app"
+contents="$staged_bundle/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources"
+/usr/bin/install -m 755 "$build_binary" "$contents/MacOS/$app_name"
+cp "$root_dir/licenses/MBPopup.txt" "$contents/Resources/MBPopup-LICENSE.txt"
 
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,6 +62,10 @@ cat > "$contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+/usr/bin/codesign --force --sign - "$staged_bundle"
+/usr/bin/codesign --verify --strict "$staged_bundle"
+/usr/bin/ditto --norsrc "$staged_bundle" "$bundle"
 
 open_app() {
   /usr/bin/open -n "$bundle"

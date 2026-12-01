@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -36,7 +41,7 @@ public struct DSMClient {
         public var errorDescription: String? {
             switch self {
             case .invalidServer:
-                return "Enter a DSM HTTPS address, such as https://nas.example.net:5001."
+                return "Enter the DiskStation IP address or a DSM HTTPS URL."
             case .invalidResponse:
                 return "DSM returned an unexpected response. Check the server address and port."
             case .unsupportedAuth:
@@ -48,7 +53,7 @@ public struct DSMClient {
             case .dsm(401):
                 return "This DSM account is disabled."
             case .dsm(402):
-                return "DSM denied access for this account."
+                return "DSM denied permission for the app’s sign-in request (402)."
             case .dsm(403):
                 return "DSM requires a one-time code. Enter it and sign in again."
             case .dsm(404):
@@ -73,7 +78,6 @@ public struct DSMClient {
 
     private let transport: URLSession
     private static let authAPI = "SYNO.API.Auth"
-    private static let sessionName = "SynologyWake"
 
     public init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -88,7 +92,7 @@ public struct DSMClient {
     }
 
     public func signIn(server: String, account: String, password: String, code: String) async throws -> Session {
-        let root = try Self.serverURL(server)
+        let root = try Self.loginURL(for: server)
         let infoURL = root.appendingPathComponent("webapi").appendingPathComponent("query.cgi")
         guard var query = URLComponents(url: infoURL, resolvingAgainstBaseURL: false) else {
             throw ClientError.invalidServer
@@ -112,7 +116,7 @@ public struct DSMClient {
         let endpoint = root.appendingPathComponent("webapi").appendingPathComponent(api.path)
         var fields = [
             ("api", Self.authAPI), ("version", String(version)), ("method", "login"),
-            ("session", Self.sessionName), ("format", "sid"),
+            ("format", "sid"),
             ("account", account), ("passwd", password)
         ]
         if !code.isEmpty { fields.append(("otp_code", code)) }
@@ -125,13 +129,23 @@ public struct DSMClient {
     public func signOut(_ session: Session) async throws {
         let fields = [
             ("api", Self.authAPI), ("version", String(session.version)), ("method", "logout"),
-            ("session", Self.sessionName), ("_sid", session.sid)
+            ("_sid", session.sid)
         ]
         let _: Response<Empty> = try await request(Self.formRequest(session.endpoint, fields: fields))
     }
 
-    private static func serverURL(_ input: String) throws -> URL {
-        guard let components = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+    public static func loginURL(for input: String) throws -> URL {
+        let input = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        var ipv4 = in_addr()
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET, input, &ipv4) == 1, let url = URL(string: "https://\(input):5001") {
+            return url
+        }
+        if inet_pton(AF_INET6, input, &ipv6) == 1, let url = URL(string: "https://[\(input)]:5001") {
+            return url
+        }
+
+        guard let components = URLComponents(string: input),
               components.scheme?.lowercased() == "https",
               let host = components.host, !host.isEmpty,
               components.user == nil, components.password == nil,
