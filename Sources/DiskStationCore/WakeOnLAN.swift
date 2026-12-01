@@ -23,6 +23,28 @@ public enum WakeOnLAN {
 
     public static func send(macAddress: String, broadcastAddress: String) throws {
         let packet = try magicPacket(for: macAddress)
+        try withBroadcastSocket(to: broadcastAddress) { descriptor, address, length in
+            let sent = packet.withUnsafeBytes { bytes in
+                sendto(descriptor, bytes.baseAddress, bytes.count, 0, address, length)
+            }
+            if sent < 0 { throw WakeError.sendFailed(errno) }
+            guard sent == packet.count else { throw WakeError.sendFailed(EIO) }
+        }
+    }
+
+    public static func checkBroadcastAccess() throws {
+        // Connecting a UDP socket checks local network access without sending a packet.
+        try withBroadcastSocket(to: "255.255.255.255") { descriptor, address, length in
+            guard connect(descriptor, address, length) == 0 else {
+                throw WakeError.sendFailed(errno)
+            }
+        }
+    }
+
+    private static func withBroadcastSocket(
+        to broadcastAddress: String,
+        _ operation: (Int32, UnsafePointer<sockaddr>, socklen_t) throws -> Void
+    ) throws {
         var destination = sockaddr_in()
         #if canImport(Darwin)
         destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -47,15 +69,12 @@ public enum WakeOnLAN {
         guard setsockopt(descriptor, SOL_SOCKET, SO_BROADCAST, &enabled, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
             throw WakeError.sendFailed(errno)
         }
-        let sent = packet.withUnsafeBytes { bytes in
-            withUnsafePointer(to: &destination) { address in
-                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(descriptor, bytes.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
+        let length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafePointer(to: &destination) { address in
+            try address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                try operation(descriptor, $0, length)
             }
         }
-        if sent < 0 { throw WakeError.sendFailed(errno) }
-        guard sent == packet.count else { throw WakeError.sendFailed(EIO) }
     }
 
     static func magicPacket(for macAddress: String) throws -> Data {
