@@ -34,6 +34,7 @@ struct DiskStationPanel: View {
             header
 
             if connection.isSignedIn {
+                downloadControls
                 if let error = connection.accountError {
                     feedback(error)
                 }
@@ -86,13 +87,46 @@ struct DiskStationPanel: View {
                     Button("Sign Out") {
                         Task { await connection.signOut() }
                     }
-                    .disabled(connection.isBusy)
+                    .disabled(connection.isBusy || connection.downloads.isWorking)
                 } label: {
                     statusPill("Signed in", symbol: "checkmark.circle.fill", color: .blue)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
+        }
+    }
+
+    private var downloadControls: some View {
+        @Bindable var downloads = connection.downloads
+        return card("Download Station", symbol: "arrow.down.circle") {
+            HStack {
+                TextField("Download link", text: $downloads.link, prompt: Text("Paste a download link"))
+                    .onSubmit { Task { await downloads.submit() } }
+                Button("Send") { Task { await downloads.submit() } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!downloads.canSubmit || connection.isBusy)
+            }
+            if downloads.showDestination {
+                field("Destination folder") {
+                    TextField("Destination folder", text: $downloads.destination, prompt: Text("SharedFolder or SharedFolder/Subfolder"))
+                        .onSubmit { Task { await downloads.submit() } }
+                }
+            }
+            if downloads.requiresCode {
+                HStack {
+                    SecureField("Download Station one-time code", text: $downloads.code)
+                    if downloads.link.isEmpty {
+                        Button("Reconnect") { Task { await downloads.reconnect() } }
+                            .disabled(downloads.code.isEmpty || downloads.isWorking)
+                    }
+                }
+            }
+            if let status = downloads.status {
+                Label(status, systemImage: "arrow.down.circle")
+                    .font(.caption.weight(.medium))
+            }
+            if let error = downloads.error { feedback(error) }
         }
     }
 

@@ -6,6 +6,63 @@ import XCTest
 @testable import DiskStationCore
 
 final class DSMClientTests: XCTestCase {
+    func testDownloadStationSessionCreatesListsAndRemovesOnlyTheRequestedTask() async throws {
+        let link = "magnet:?xt=urn:btih:test&dn=a%2Cb"
+        let client = makeClient { request in
+            switch request.url?.path {
+            case "/webapi/query.cgi":
+                let query = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?
+                    .queryItems?.first { $0.name == "query" }?.value
+                if query == "SYNO.DownloadStation.Task" {
+                    return #"{"success":true,"data":{"SYNO.DownloadStation.Task":{"path":"DownloadStation/task.cgi","minVersion":1,"maxVersion":3}}}"#
+                }
+                XCTAssertEqual(query, "SYNO.API.Auth")
+                return Self.catalog
+            case "/webapi/entry.cgi":
+                let fields = try Self.formFields(request)
+                XCTAssertEqual(fields["session"], "DownloadStation")
+                XCTAssertEqual(fields["method"], "login")
+                return #"{"success":true,"data":{"sid":"download-sid"}}"#
+            case "/webapi/DownloadStation/task.cgi":
+                let fields = try Self.formFields(request)
+                XCTAssertEqual(fields["_sid"], "download-sid")
+                XCTAssertEqual(fields["version"], "3")
+                switch fields["method"] {
+                case "list":
+                    XCTAssertEqual(fields["additional"], "detail")
+                    XCTAssertEqual(fields["limit"], "-1")
+                    return #"{"success":true,"data":{"total":1,"offset":0,"tasks":[{"id":"dbid_17","username":"me","status":"finished","additional":{"detail":{"create_time":"1700000000","uri":"magnet:?xt=urn:btih:test&dn=a%2Cb"}}}]}}"#
+                case "create":
+                    XCTAssertEqual(fields["uri"], link)
+                    XCTAssertEqual(fields["destination"], "Downloads/Incoming Files")
+                    return #"{"success":true}"#
+                case "delete":
+                    XCTAssertEqual(fields["force_complete"], "false")
+                    if fields["id"] == "dbid_17" {
+                        return #"{"success":true,"data":[{"id":"dbid_17","error":0}]}"#
+                    }
+                    XCTAssertEqual(fields["id"], "dbid_18")
+                    return #"{"success":true,"data":[{"id":"dbid_18","error":405}]}"#
+                default: throw URLError(.unsupportedURL)
+                }
+            default: throw URLError(.unsupportedURL)
+            }
+        }
+        let server = try XCTUnwrap(URL(string: "https://nas.example.net"))
+        let session = try await client.connectDownloads(server: server, account: "me", password: "test", code: "")
+        try await client.createDownload(link, destination: "Downloads/Incoming Files", in: session)
+        let tasks = try await client.downloadTasks(in: session)
+        let task = try XCTUnwrap(tasks.first)
+        XCTAssertEqual(task.status, "finished")
+        XCTAssertEqual(task.created, 1_700_000_000)
+        XCTAssertEqual(task.uri, link)
+        try await client.removeCompletedDownload(id: task.id, in: session)
+        do {
+            try await client.removeCompletedDownload(id: "dbid_18", in: session)
+            XCTFail("Expected failed cleanup to be reported")
+        } catch DSMClient.ClientError.dsm(405) {}
+    }
+
     #if os(macOS)
     func testHostnameDiscoveryPrefersQuickConnectLANNameAndFiltersCertificateNames() {
         let names = [

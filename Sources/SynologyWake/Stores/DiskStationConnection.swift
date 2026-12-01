@@ -6,6 +6,7 @@ import Observation
 @Observable
 final class DiskStationConnection {
     private let client = DSMClient()
+    let downloads = DownloadQueue()
     private var session: DSMClient.Session?
     private var passwordDraft: (login: DSMKeychain.Login, value: String)?
 
@@ -77,12 +78,14 @@ final class DiskStationConnection {
         } catch {
             accountError = "Signed in. Couldn’t save the login to Keychain. \(error.localizedDescription)"
         }
+        downloads.start(for: login)
     }
 
     func signOut() async {
-        guard !isBusy, let session else { return }
+        guard !isBusy, !downloads.isWorking, let session else { return }
         accountError = nil
         isBusy = true
+        await downloads.stop()
         defer {
             self.session = nil
             isBusy = false

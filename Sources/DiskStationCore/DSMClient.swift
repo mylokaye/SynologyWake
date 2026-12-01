@@ -19,7 +19,9 @@ public struct DSMClient {
         let sid: String
     }
 
-    private struct Empty: Decodable {}
+    private struct Empty: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
 
     private struct Response<Payload: Decodable>: Decodable {
         struct Failure: Decodable { let code: Int }
@@ -32,6 +34,7 @@ public struct DSMClient {
         fileprivate let endpoint: URL
         fileprivate let version: Int
         fileprivate let sid: String
+        fileprivate let scope: String?
     }
 
     public enum ClientError: LocalizedError {
@@ -92,7 +95,31 @@ public struct DSMClient {
     }
 
     public func signIn(server: String, account: String, password: String, code: String) async throws -> Session {
+        try await signIn(server: server, account: account, password: password, code: code, scope: nil)
+    }
+
+    private func signIn(server: String, account: String, password: String, code: String, scope: String?) async throws -> Session {
         let root = try Self.loginURL(for: server)
+        let api = try await apiInfo(Self.authAPI, at: root)
+        guard api.minVersion > 0,
+              min(api.maxVersion, 6) >= max(api.minVersion, 3),
+              api.path.range(of: #"^[A-Za-z0-9_-]+\.cgi$"#, options: .regularExpression) != nil else {
+            throw ClientError.unsupportedAuth
+        }
+        let version = min(api.maxVersion, 6)
+        let endpoint = root.appendingPathComponent("webapi").appendingPathComponent(api.path)
+        var fields = [
+            ("api", Self.authAPI), ("version", String(version)), ("method", "login"),
+            ("format", "sid"), ("account", account), ("passwd", password)
+        ]
+        if let scope { fields.append(("session", scope)) }
+        if !code.isEmpty { fields.append(("otp_code", code)) }
+        let login: Response<Login> = try await request(Self.formRequest(endpoint, fields: fields))
+        guard let sid = login.data?.sid, !sid.isEmpty else { throw ClientError.invalidResponse }
+        return Session(endpoint: endpoint, version: version, sid: sid, scope: scope)
+    }
+
+    private func apiInfo(_ name: String, at root: URL) async throws -> APIInfo {
         let infoURL = root.appendingPathComponent("webapi").appendingPathComponent("query.cgi")
         guard var query = URLComponents(url: infoURL, resolvingAgainstBaseURL: false) else {
             throw ClientError.invalidServer
@@ -101,36 +128,20 @@ public struct DSMClient {
             URLQueryItem(name: "api", value: "SYNO.API.Info"),
             URLQueryItem(name: "version", value: "1"),
             URLQueryItem(name: "method", value: "query"),
-            URLQueryItem(name: "query", value: Self.authAPI)
+            URLQueryItem(name: "query", value: name)
         ]
         guard let url = query.url else { throw ClientError.invalidServer }
         let catalog: Response<[String: APIInfo]> = try await request(URLRequest(url: url))
-        guard let api = catalog.data?[Self.authAPI],
-              api.minVersion > 0,
-              min(api.maxVersion, 6) >= max(api.minVersion, 3),
-              api.path.range(of: #"^[A-Za-z0-9_-]+\.cgi$"#, options: .regularExpression) != nil else {
-            throw ClientError.unsupportedAuth
-        }
-
-        let version = min(api.maxVersion, 6)
-        let endpoint = root.appendingPathComponent("webapi").appendingPathComponent(api.path)
-        var fields = [
-            ("api", Self.authAPI), ("version", String(version)), ("method", "login"),
-            ("format", "sid"),
-            ("account", account), ("passwd", password)
-        ]
-        if !code.isEmpty { fields.append(("otp_code", code)) }
-
-        let login: Response<Login> = try await request(Self.formRequest(endpoint, fields: fields))
-        guard let sid = login.data?.sid, !sid.isEmpty else { throw ClientError.invalidResponse }
-        return Session(endpoint: endpoint, version: version, sid: sid)
+        guard let api = catalog.data?[name] else { throw ClientError.unsupportedAuth }
+        return api
     }
 
     public func signOut(_ session: Session) async throws {
-        let fields = [
+        var fields = [
             ("api", Self.authAPI), ("version", String(session.version)), ("method", "logout"),
             ("_sid", session.sid)
         ]
+        if let scope = session.scope { fields.append(("session", scope)) }
         let _: Response<Empty> = try await request(Self.formRequest(session.endpoint, fields: fields))
     }
 
@@ -184,5 +195,117 @@ public struct DSMClient {
             throw ClientError.dsm(code)
         }
         return result
+    }
+}
+
+extension DSMClient {
+    public struct DownloadSession {
+        fileprivate let auth: Session
+        fileprivate let endpoint: URL
+    }
+
+    public struct DownloadTask: Decodable {
+        public let id: String
+        public let username: String?
+        public let status: String
+        private let additional: Additional?
+
+        public var uri: String? { additional?.detail?.uri }
+        public var created: Int64? { additional?.detail?.created }
+
+        private struct Additional: Decodable {
+            let detail: Detail?
+        }
+
+        private struct Detail: Decodable {
+            let uri: String?
+            let created: Int64?
+
+            enum CodingKeys: String, CodingKey { case uri, created = "create_time" }
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                uri = try values.decodeIfPresent(String.self, forKey: .uri)
+                created = (try? values.decode(Int64.self, forKey: .created))
+                    ?? (try? values.decode(String.self, forKey: .created)).flatMap(Int64.init)
+            }
+        }
+
+        enum CodingKeys: String, CodingKey { case id, username, status, additional }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(String.self, forKey: .id)
+            username = try? values.decode(String.self, forKey: .username)
+            status = try values.decode(String.self, forKey: .status)
+            additional = try values.decodeIfPresent(Additional.self, forKey: .additional)
+        }
+    }
+
+    private struct DownloadList: Decodable {
+        let total: Int
+        let offset: Int
+        let tasks: [DownloadTask]
+    }
+
+    private struct DeleteResult: Decodable {
+        let id: String
+        let error: Int
+    }
+
+    private static let downloadAPI = "SYNO.DownloadStation.Task"
+
+    public func connectDownloads(server: URL, account: String, password: String, code: String) async throws -> DownloadSession {
+        let root = try Self.loginURL(for: server.absoluteString)
+        let api = try await apiInfo(Self.downloadAPI, at: root)
+        guard api.minVersion <= 3, api.maxVersion >= 3,
+              api.path.range(of: #"^(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.cgi$"#, options: .regularExpression) != nil else {
+            throw ClientError.unsupportedAuth
+        }
+        let auth = try await signIn(server: root.absoluteString, account: account, password: password, code: code, scope: "DownloadStation")
+        let endpoint = root.appendingPathComponent("webapi").appendingPathComponent(api.path)
+        return DownloadSession(auth: auth, endpoint: endpoint)
+    }
+
+    public func disconnectDownloads(_ session: DownloadSession) async throws {
+        try await signOut(session.auth)
+    }
+
+    public func downloadTasks(in session: DownloadSession) async throws -> [DownloadTask] {
+        let result: Response<DownloadList> = try await downloadRequest(
+            "list", fields: [("limit", "-1"), ("additional", "detail")], in: session
+        )
+        guard let list = result.data, list.offset == 0, list.total == list.tasks.count else {
+            throw ClientError.invalidResponse
+        }
+        return list.tasks
+    }
+
+    public func createDownload(_ uri: String, destination: String? = nil, in session: DownloadSession) async throws {
+        var fields = [("uri", uri)]
+        if let destination { fields.append(("destination", destination)) }
+        let _: Response<Empty> = try await downloadRequest("create", fields: fields, in: session)
+    }
+
+    public func removeCompletedDownload(id: String, in session: DownloadSession) async throws {
+        guard id.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else {
+            throw ClientError.invalidResponse
+        }
+        let result: Response<[DeleteResult]> = try await downloadRequest(
+            "delete", fields: [("id", id), ("force_complete", "false")], in: session
+        )
+        guard let actions = result.data, actions.count == 1, let action = actions.first, action.id == id else {
+            throw ClientError.invalidResponse
+        }
+        guard action.error == 0 else { throw ClientError.dsm(action.error) }
+    }
+
+    private func downloadRequest<Payload: Decodable>(
+        _ method: String, fields: [(String, String)], in session: DownloadSession
+    ) async throws -> Response<Payload> {
+        let parameters = [
+            ("api", Self.downloadAPI), ("version", "3"), ("method", method), ("_sid", session.auth.sid)
+        ] + fields
+        return try await request(Self.formRequest(session.endpoint, fields: parameters))
     }
 }
