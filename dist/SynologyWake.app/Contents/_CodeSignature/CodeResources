@@ -4,6 +4,10 @@
 <dict>
 	<key>files</key>
 	<dict>
+		<key>Resources/AppIcon.icns</key>
+		<data>
+		/RBkNhATDH++tsE05pKuXiyk3jI=
+		</data>
 		<key>Resources/MBPopup-LICENSE.txt</key>
 		<data>
 		6etgTWDUPRh1+3XaZOrUw+/+bRA=
@@ -11,6 +15,13 @@
 	</dict>
 	<key>files2</key>
 	<dict>
+		<key>Resources/AppIcon.icns</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			Ci8b2QOBlBH0a+K/6PNLOaZSGqEswiQ4pKU9Jsy0Hh4=
+			</data>
+		</dict>
 		<key>Resources/MBPopup-LICENSE.txt</key>
 		<dict>
 			<key>hash2</key>

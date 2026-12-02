@@ -32,6 +32,7 @@ staged_bundle="$staging/$app_name.app"
 contents="$staged_bundle/Contents"
 mkdir -p "$contents/MacOS" "$contents/Resources"
 /usr/bin/install -m 755 "$build_binary" "$contents/MacOS/$app_name"
+cp "$root_dir/Resources/AppIcon.icns" "$contents/Resources/AppIcon.icns"
 cp "$root_dir/licenses/MBPopup.txt" "$contents/Resources/MBPopup-LICENSE.txt"
 
 cat > "$contents/Info.plist" <<PLIST
@@ -43,6 +44,8 @@ cat > "$contents/Info.plist" <<PLIST
   <string>$app_name</string>
   <key>CFBundleIdentifier</key>
   <string>$bundle_id</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
   <key>CFBundleName</key>
   <string>Synology Wake</string>
   <key>CFBundlePackageType</key>

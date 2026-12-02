@@ -6,6 +6,8 @@
   <string>SynologyWake</string>
   <key>CFBundleIdentifier</key>
   <string>com.mylokaye.SynologyWake</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon.icns</string>
   <key>CFBundleName</key>
   <string>Synology Wake</string>
   <key>CFBundlePackageType</key>
