@@ -19,10 +19,15 @@ final class DownloadQueue {
         }
     }
 
-    private struct Pending {
+    private struct Pending: Codable {
         let linkDigest: Data
         let previousIDs: Set<String>
         var checks = 0
+    }
+
+    private struct Snapshot: Codable {
+        var tracked: [Tracked]
+        var pending: Pending?
     }
 
     private let client = DSMClient()
@@ -33,7 +38,8 @@ final class DownloadQueue {
     private var pending: Pending?
     private var taskStatuses: [String] = []
 
-    var link = ""
+    private(set) var link = ""
+    private(set) var defaultFolder = ""
     var code = ""
     var destination = ""
     private(set) var isWorking = false
@@ -52,16 +58,26 @@ final class DownloadQueue {
         return tracked.isEmpty ? nil : "Downloading"
     }
 
+    var canPaste: Bool { login != nil && !isWorking && pending == nil }
+
     var canSubmit: Bool {
-        login != nil && !isWorking && pending == nil
+        canPaste
             && (!requiresCode || !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             && !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func start(for login: DSMKeychain.Login) {
         self.login = login
+        defaultFolder = storageKey.flatMap { UserDefaults.standard.string(forKey: $0 + ".folder") } ?? ""
         if let key = storageKey, let data = UserDefaults.standard.data(forKey: key) {
-            tracked = (try? JSONDecoder().decode([Tracked].self, from: data)) ?? []
+            let decoder = JSONDecoder()
+            if let snapshot = try? decoder.decode(Snapshot.self, from: data) {
+                tracked = snapshot.tracked
+                pending = snapshot.pending
+            } else {
+                // Earlier versions stored the tracked array directly.
+                tracked = (try? decoder.decode([Tracked].self, from: data)) ?? []
+            }
         }
         monitor = Task { [weak self] in
             while !Task.isCancelled {
@@ -84,10 +100,39 @@ final class DownloadQueue {
         link = ""
         code = ""
         destination = ""
+        defaultFolder = ""
         showDestination = false
         error = nil
         requiresCode = false
         if let currentSession { try? await client.disconnectDownloads(currentSession) }
+    }
+
+    func setDefaultFolder(_ value: String) {
+        guard let key = storageKey else { return }
+        defaultFolder = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        UserDefaults.standard.set(defaultFolder, forKey: key + ".folder")
+    }
+
+    func paste(_ value: String?) async {
+        guard canPaste else { return }
+        let copied = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard Self.isDownloadLink(copied) else {
+            error = "Copy one HTTP, HTTPS, FTP, FTPS or magnet link, then click Paste. Encode commas as %2C."
+            return
+        }
+        link = copied
+        destination = defaultFolder
+        await submit()
+    }
+
+    func cancelSubmission() {
+        guard !isWorking else { return }
+        link = ""
+        destination = ""
+        code = ""
+        showDestination = false
+        requiresCode = false
+        error = nil
     }
 
     func submit() async {
@@ -113,7 +158,9 @@ final class DownloadQueue {
             attemptedCreate = true
             let folder = destination.trimmingCharacters(in: .whitespacesAndNewlines)
             try await client.createDownload(value, destination: folder.isEmpty ? nil : folder, in: session)
+            showDestination = false
             pending = Pending(linkDigest: linkDigest, previousIDs: Set(before.map(\.id)))
+            persist()
             if link.trimmingCharacters(in: .whitespacesAndNewlines) == value { link = "" }
             try await refresh(in: session, account: login.account)
         } catch {
@@ -138,7 +185,7 @@ final class DownloadQueue {
 
     private func check() async {
         guard let login, !isWorking, pending != nil || !tracked.isEmpty,
-              !requiresCode || !code.isEmpty else { return }
+              !requiresCode || (link.isEmpty && !code.isEmpty) else { return }
         isWorking = true
         defer { isWorking = false }
         do {
@@ -180,7 +227,6 @@ final class DownloadQueue {
             }
             if matches.count == 1, let item = matches.first.flatMap(Tracked.init) {
                 tracked.append(item)
-                persist()
                 self.pending = nil
             } else if matches.count > 1 || pending.checks >= 3 {
                 self.pending = nil
@@ -189,6 +235,7 @@ final class DownloadQueue {
                 pending.checks += 1
                 self.pending = pending
             }
+            persist()
         }
 
         taskStatuses = []
@@ -243,7 +290,7 @@ final class DownloadQueue {
     }
 
     private func persist() {
-        guard let key = storageKey, let data = try? JSONEncoder().encode(tracked) else { return }
+        guard let key = storageKey, let data = try? JSONEncoder().encode(Snapshot(tracked: tracked, pending: pending)) else { return }
         UserDefaults.standard.set(data, forKey: key)
     }
 

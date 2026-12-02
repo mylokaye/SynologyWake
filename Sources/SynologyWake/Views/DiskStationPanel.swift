@@ -25,6 +25,10 @@ struct DiskStationPanel: View {
     @State private var localNetworkAccess = LocalNetworkAccess.checking
     @State private var accessCheck = 0
     @State private var onlineServer: URL?
+    @State private var checkedServer: URL?
+    @State private var editingWake = false
+    @State private var editingFolder = false
+    @State private var folderDraft = ""
     @State private var verifiedIPServer: URL?
     @State private var failedIPServer: URL?
     @State private var lookupAttempt = 0
@@ -33,15 +37,30 @@ struct DiskStationPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             header
 
-            if connection.isSignedIn {
-                downloadControls
-                if let error = connection.accountError {
-                    feedback(error)
+            if !isOnline && (statusServer == nil || checkedServer == statusServer) {
+                wakeControls
+            }
+            if !isOnline, let status = connection.wakeStatus {
+                HStack {
+                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    if !connection.waitingForWake {
+                        Button("Dismiss") { connection.clearWakeFeedback() }
+                            .font(.caption).buttonStyle(.borderless)
+                    }
                 }
-            } else if localNetworkAccess == .available {
-                diskStationControls
+            }
+
+            if connection.isSignedIn {
+                if editingFolder {
+                    folderSettings
+                } else if isOnline {
+                    downloadControls
+                } else if checkedServer != statusServer {
+                    ProgressView("Checking DiskStation…").controlSize(.small)
+                }
+                if let error = connection.accountError { feedback(error) }
             } else {
-                localNetworkControls
+                accountControls
             }
 
             HStack {
@@ -57,6 +76,7 @@ struct DiskStationPanel: View {
         .task(id: accessCheck) {
             await checkLocalNetworkAccess()
         }
+        .onChange(of: statusServer) { _, _ in connection.clearWakeFeedback() }
         .task(id: statusServer) { [statusServer] in
             await monitorStatus(at: statusServer)
         }
@@ -80,32 +100,71 @@ struct DiskStationPanel: View {
                 .font(.system(size: 17, weight: .semibold))
             Spacer(minLength: 0)
             if isOnline {
-                statusPill("Online", symbol: "circle.fill", color: .green)
+                statusPill("Online")
             }
             if connection.isSignedIn {
                 Menu {
+                    Button("Default Download Folder…") {
+                        folderDraft = connection.downloads.defaultFolder
+                        editingFolder = true
+                    }
+                    .disabled(connection.isBusy || connection.downloads.isWorking)
+                    Divider()
                     Button("Sign Out") {
+                        editingFolder = false
                         Task { await connection.signOut() }
                     }
                     .disabled(connection.isBusy || connection.downloads.isWorking)
                 } label: {
-                    statusPill("Signed in", symbol: "checkmark.circle.fill", color: .blue)
+                    statusPill("Signed in", showsMenu: true)
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .accessibilityLabel("Signed in")
                 .fixedSize()
             }
         }
     }
 
+    private var folderSettings: some View {
+        card("Default Download Folder", symbol: "folder") {
+            TextField("Shared folder or subfolder", text: $folderDraft, prompt: Text("SharedFolder/Subfolder"))
+                .onSubmit(saveFolder)
+            Text("Leave blank to use Download Station’s default.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Cancel") { editingFolder = false }
+                Button("Save", action: saveFolder).primaryActionStyle()
+            }
+        }
+    }
+
+    private func saveFolder() {
+        connection.downloads.setDefaultFolder(folderDraft)
+        editingFolder = false
+    }
+
     private var downloadControls: some View {
         @Bindable var downloads = connection.downloads
-        return card("Download Station", symbol: "arrow.down.circle") {
-            HStack {
-                TextField("Download link", text: $downloads.link, prompt: Text("Paste a download link"))
-                    .onSubmit { Task { await downloads.submit() } }
-                Button("Send") { Task { await downloads.submit() } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!downloads.canSubmit || connection.isBusy)
+        let needsInput = downloads.showDestination || downloads.requiresCode
+        return VStack(alignment: .leading, spacing: 8) {
+            if !needsInput {
+                HStack(spacing: 8) {
+                    Button {
+                        let board = NSPasteboard.general
+                        let value = board.string(forType: .URL) ?? board.string(forType: .string)
+                        Task { await downloads.paste(value) }
+                    } label: {
+                        Label("Paste", systemImage: "doc.on.clipboard")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .primaryActionStyle()
+                    .disabled(!downloads.canPaste || connection.isBusy)
+                    .help("Paste a link and send it to Download Station")
+                    openDSMButton
+                }
+                .controlSize(.large)
             }
             if downloads.showDestination {
                 field("Destination folder") {
@@ -114,12 +173,19 @@ struct DiskStationPanel: View {
                 }
             }
             if downloads.requiresCode {
+                SecureField("Download Station one-time code", text: $downloads.code)
+                    .onSubmit { Task { await finishDownloadInput() } }
+            }
+            if needsInput {
                 HStack {
-                    SecureField("Download Station one-time code", text: $downloads.code)
-                    if downloads.link.isEmpty {
-                        Button("Reconnect") { Task { await downloads.reconnect() } }
-                            .disabled(downloads.code.isEmpty || downloads.isWorking)
+                    if !downloads.link.isEmpty {
+                        Button("Cancel") { downloads.cancelSubmission() }.disabled(downloads.isWorking)
                     }
+                    Button(downloads.link.isEmpty ? "Reconnect" : "Continue") {
+                        Task { await finishDownloadInput() }
+                    }
+                    .disabled(connection.isBusy || downloads.isWorking ||
+                        (downloads.link.isEmpty ? downloads.code.isEmpty : !downloads.canSubmit))
                 }
             }
             if let status = downloads.status {
@@ -130,18 +196,45 @@ struct DiskStationPanel: View {
         }
     }
 
-    private func statusPill(_ title: LocalizedStringKey, symbol: String, color: Color) -> some View {
-        Label {
-            Text(title)
-        } icon: {
-            Image(systemName: symbol)
+    @ViewBuilder
+    private var openDSMButton: some View {
+        if let url = statusServer {
+            Link(destination: url) {
+                Label("Open", systemImage: "arrow.up.right.square")
+            }
+            .buttonStyle(.bordered)
+            .help("Open DSM in your default browser")
+            .accessibilityLabel("Open DSM in browser")
+        }
+    }
+
+    private func finishDownloadInput() async {
+        let downloads = connection.downloads
+        if downloads.link.isEmpty {
+            await downloads.reconnect()
+        } else {
+            await downloads.submit()
+        }
+    }
+
+    private func statusPill(_ title: LocalizedStringKey, showsMenu: Bool = false) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: "circle.fill")
                 .imageScale(.small)
-                .foregroundStyle(color)
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+            Text(title)
+            if showsMenu {
+                Image(systemName: "chevron.down")
+                    .imageScale(.small)
+                    .accessibilityHidden(true)
+            }
         }
         .font(.caption.weight(.semibold))
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(color.opacity(0.14), in: Capsule())
+        .background(.green.opacity(0.14), in: Capsule())
+        .contentShape(Capsule())
         .fixedSize(horizontal: true, vertical: false)
     }
 
@@ -181,55 +274,48 @@ struct DiskStationPanel: View {
     }
 
     private var localNetworkControls: some View {
-        card("Local Network Access", symbol: "network") {
-            if localNetworkAccess == .checking {
-                ProgressView("Checking local network access…")
-                    .controlSize(.small)
-            } else {
-                Text("Allow Synology Wake in the macOS prompt. If you previously declined, go to System Settings → Privacy & Security → Local Network.")
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("If access is already allowed, check your Wi-Fi or Ethernet connection.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Check Again") { accessCheck += 1 }
-            }
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Allow Synology Wake in System Settings → Privacy & Security → Local Network. If access is already allowed, check your network connection.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Check Again") { accessCheck += 1 }
         }
     }
 
-    @ViewBuilder
-    private var diskStationControls: some View {
+    private var wakeControls: some View {
         card("Wake on LAN", symbol: "bolt") {
-            HStack(alignment: .top, spacing: 10) {
+            DisclosureGroup(macAddress.isEmpty ? "Set up Wake on LAN" : "Wake settings", isExpanded: $editingWake) {
                 field("MAC address") {
                     TextField("MAC address", text: $macAddress, prompt: Text("AA:BB:CC:DD:EE:FF"))
-                        .font(.system(.callout, design: .monospaced))
                 }
                 field("Broadcast IPv4") {
                     TextField("Broadcast IPv4", text: $broadcastAddress)
-                        .font(.system(.callout, design: .monospaced))
                 }
             }
-            if !isOnline {
+            if localNetworkAccess == .unavailable && (editingWake || !macAddress.isEmpty) {
+                localNetworkControls
+            } else if !macAddress.isEmpty && !connection.waitingForWake {
                 Button("Wake DiskStation", systemImage: "bolt.fill") {
-                    connection.wake(macAddress: macAddress, broadcastAddress: broadcastAddress)
+                    connection.wake(macAddress: macAddress, broadcastAddress: broadcastAddress, server: statusServer)
+                    if connection.wakeError == nil { editingWake = false }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(macAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                if let status = connection.wakeStatus {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
-                }
-                if let error = connection.wakeError {
-                    feedback(error)
-                }
+                .primaryActionStyle()
+                .disabled(localNetworkAccess != .available)
             }
+            if let error = connection.wakeError { feedback(error) }
         }
+    }
 
-        card("DSM account", symbol: "person.crop.circle") {
+    private var accountControls: some View {
+        card(isOnline ? "DSM account" : "DiskStation address", symbol: isOnline ? "person.crop.circle" : "externaldrive") {
             VStack(alignment: .leading, spacing: 9) {
                 field("Server") {
                     TextField("Server", text: $server, prompt: Text("DiskStation IP or HTTPS URL"))
                         .font(.system(.footnote, design: .monospaced))
                         .focused($serverFocused)
+                }
+                if isOnline, serverFocused, unverifiedIPServer != nil {
+                    Button("Verify Address") { serverFocused = false }
                 }
                 if let lookup = addressLookup {
                     if failedIPServer == lookup.url {
@@ -240,22 +326,38 @@ struct DiskStationPanel: View {
                             .controlSize(.small)
                     }
                 }
-                HStack(alignment: .top, spacing: 10) {
+                if !serverFocused, !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, statusServer == nil {
+                    feedback(DSMClient.ClientError.invalidServer.localizedDescription)
+                }
+                if let statusServer, !isOnline, !serverFocused, !connection.waitingForWake {
+                    if checkedServer == statusServer {
+                        Text("Waiting for the DSM port to respond.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        ProgressView("Checking DiskStation…").controlSize(.small)
+                    }
+                }
+                if loginServer != nil {
                     field("Account") {
                         TextField("Account", text: $account)
                     }
-                    field("Password") {
-                        SecureField("Password", text: password)
-                            .disabled(login == nil)
+                    if let login {
+                        field("Password") {
+                            SecureField("Password", text: password)
+                        }
+                        if connection.codeLogin == login {
+                            field("One-time code") {
+                                SecureField("One-time code", text: $connection.code)
+                            }
+                        }
                     }
-                }
-                HStack(alignment: .bottom, spacing: 10) {
-                    field("One-time code") {
-                        SecureField("One-time code", text: $connection.code, prompt: Text("Optional"))
+                    HStack {
+                        if login != nil {
+                            Button("Sign In", action: signIn)
+                                .primaryActionStyle()
+                                .disabled(!canSignIn)
+                        }
+                        openDSMButton
                     }
-                    Button("Sign In", action: signIn)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!canSignIn)
                 }
             }
             .onSubmit(signIn)
@@ -263,16 +365,16 @@ struct DiskStationPanel: View {
             if connection.isBusy {
                 ProgressView().controlSize(.small).accessibilityLabel("Contacting DSM")
             }
-            if let error = connection.accountError ?? connection.keychainReadError {
+            if loginServer != nil, let error = connection.accountError ?? connection.keychainReadError {
                 feedback(error)
             }
         }
     }
 
     private func feedback(_ message: String) -> some View {
-        Text(message)
-            .font(.caption)
-            .foregroundStyle(.red)
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(.callout)
+            .foregroundStyle(.primary)
             .fixedSize(horizontal: false, vertical: true)
     }
 
@@ -299,10 +401,16 @@ struct DiskStationPanel: View {
 
     private var canSignIn: Bool {
         !connection.isBusy && !connection.password(for: login).isEmpty
+            && (connection.codeLogin != login || !connection.code.isEmpty)
+    }
+
+    private var loginServer: URL? {
+        guard !connection.isSignedIn, isOnline, unverifiedIPServer == nil else { return nil }
+        return onlineServer
     }
 
     private var login: DSMKeychain.Login? {
-        guard !connection.isSignedIn, unverifiedIPServer == nil, let url = statusServer else { return nil }
+        guard let url = loginServer else { return nil }
         return DSMKeychain.Login(server: url, account: account)
     }
 
@@ -315,8 +423,7 @@ struct DiskStationPanel: View {
     }
 
     private var statusServer: URL? {
-        guard localNetworkAccess == .available else { return nil }
-        return try? DSMClient.loginURL(for: server)
+        connection.signedInServer ?? (try? DSMClient.loginURL(for: server))
     }
 
     private var isOnline: Bool {
@@ -331,18 +438,20 @@ struct DiskStationPanel: View {
     }
 
     private var addressLookup: AddressLookup? {
-        guard !serverFocused, !connection.isSignedIn, let url = unverifiedIPServer else { return nil }
+        guard isOnline, !serverFocused, !connection.isSignedIn, let url = unverifiedIPServer else { return nil }
         return AddressLookup(url: url, attempt: lookupAttempt)
     }
 
     private func monitorStatus(at url: URL?) async {
         guard !Task.isCancelled else { return }
         onlineServer = nil
+        checkedServer = nil
         guard let url else { return }
 
         // Let address edits settle before attempting a connection.
         try? await Task.sleep(for: .milliseconds(350))
         await DSMReachability.monitor(at: url) { reachable in
+            checkedServer = url
             onlineServer = reachable ? url : nil
         }
     }
@@ -361,11 +470,26 @@ struct DiskStationPanel: View {
     }
 
     private func signIn() {
-        if unverifiedIPServer != nil {
+        if serverFocused {
             serverFocused = false
             return
         }
         guard canSignIn, let login else { return }
         Task { await connection.signIn(login) }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func primaryActionStyle() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            buttonStyle(.glassProminent)
+        } else {
+            buttonStyle(.borderedProminent)
+        }
+        #else
+        buttonStyle(.borderedProminent)
+        #endif
     }
 }

@@ -31,6 +31,7 @@ public struct DSMClient {
     }
 
     public struct Session {
+        public let server: URL
         fileprivate let endpoint: URL
         fileprivate let version: Int
         fileprivate let sid: String
@@ -116,7 +117,7 @@ public struct DSMClient {
         if !code.isEmpty { fields.append(("otp_code", code)) }
         let login: Response<Login> = try await request(Self.formRequest(endpoint, fields: fields))
         guard let sid = login.data?.sid, !sid.isEmpty else { throw ClientError.invalidResponse }
-        return Session(endpoint: endpoint, version: version, sid: sid, scope: scope)
+        return Session(server: root, endpoint: endpoint, version: version, sid: sid, scope: scope)
     }
 
     private func apiInfo(_ name: String, at root: URL) async throws -> APIInfo {

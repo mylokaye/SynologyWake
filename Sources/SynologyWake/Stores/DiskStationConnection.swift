@@ -10,6 +10,9 @@ final class DiskStationConnection {
     private var session: DSMClient.Session?
     private var passwordDraft: (login: DSMKeychain.Login, value: String)?
 
+    private var wakeMonitor: Task<Void, Never>?
+    private(set) var waitingForWake = false
+    private(set) var codeLogin: DSMKeychain.Login?
     var code = ""
     private(set) var isBusy = false
     private(set) var accountError: String?
@@ -17,6 +20,7 @@ final class DiskStationConnection {
     private(set) var wakeError: String?
     private(set) var wakeStatus: String?
 
+    var signedInServer: URL? { session?.server }
     var isSignedIn: Bool { session != nil }
 
     func password(for login: DSMKeychain.Login?) -> String {
@@ -31,6 +35,11 @@ final class DiskStationConnection {
 
     func loadSavedPassword(for login: DSMKeychain.Login?) async {
         guard !Task.isCancelled else { return }
+        if let codeLogin, codeLogin != login {
+            self.codeLogin = nil
+            code = ""
+            accountError = nil
+        }
         if passwordDraft?.login != login { passwordDraft = nil }
         keychainReadError = nil
         guard let login, passwordDraft == nil, !isBusy else { return }
@@ -65,10 +74,14 @@ final class DiskStationConnection {
                 server: login.server.absoluteString,
                 account: login.account,
                 password: password,
-                code: code.trimmingCharacters(in: .whitespacesAndNewlines)
+                code: codeLogin == login ? code.trimmingCharacters(in: .whitespacesAndNewlines) : ""
             )
             passwordDraft = nil
+            codeLogin = nil
         } catch {
+            if case DSMClient.ClientError.dsm(let number) = error, [403, 404].contains(number) {
+                codeLogin = login
+            }
             accountError = Self.message(for: error)
             return
         }
@@ -98,12 +111,40 @@ final class DiskStationConnection {
         }
     }
 
-    func wake(macAddress: String, broadcastAddress: String) {
-        wakeError = nil
+    func clearWakeFeedback() {
+        wakeMonitor?.cancel()
+        wakeMonitor = nil
+        waitingForWake = false
         wakeStatus = nil
+        wakeError = nil
+    }
+
+    func wake(macAddress: String, broadcastAddress: String, server: URL?) {
+        clearWakeFeedback()
         do {
             try WakeOnLAN.send(macAddress: macAddress, broadcastAddress: broadcastAddress)
             wakeStatus = "Wake packet sent at \(Date.now.formatted(date: .omitted, time: .standard))."
+            guard let server else { return }
+            waitingForWake = true
+            wakeStatus = "Wake packet sent. Waiting for DiskStation…"
+            wakeMonitor = Task {
+                let clock = ContinuousClock()
+                let deadline = clock.now + .seconds(120)
+                while clock.now < deadline {
+                    let reachable = await DSMReachability.isOnline(at: server)
+                    guard !Task.isCancelled else { return }
+                    if reachable {
+                        wakeStatus = "DSM port responded at \(Date.now.formatted(date: .omitted, time: .standard))."
+                        waitingForWake = false
+                        return
+                    }
+                    do { try await clock.sleep(until: min(deadline, clock.now + .seconds(5))) }
+                    catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                wakeStatus = "No response from the DSM port after two minutes. You can try waking it again."
+                waitingForWake = false
+            }
         } catch {
             wakeError = error.localizedDescription
         }

@@ -16,7 +16,7 @@ enum DSMReachability {
         }
     }
 
-    private static func isOnline(at url: URL) async -> Bool {
+    static func isOnline(at url: URL) async -> Bool {
         guard let host = url.host(),
               let portNumber = UInt16(exactly: url.port ?? 443),
               let port = NWEndpoint.Port(rawValue: portNumber) else {
