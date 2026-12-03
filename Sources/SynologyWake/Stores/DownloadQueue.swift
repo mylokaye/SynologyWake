@@ -68,7 +68,7 @@ final class DownloadQueue {
 
     func start(for login: DSMKeychain.Login) {
         self.login = login
-        defaultFolder = storageKey.flatMap { UserDefaults.standard.string(forKey: $0 + ".folder") } ?? ""
+        defaultFolder = DSMClient.downloadFolder(storageKey.flatMap { UserDefaults.standard.string(forKey: $0 + ".folder") } ?? "")
         if let key = storageKey, let data = UserDefaults.standard.data(forKey: key) {
             let decoder = JSONDecoder()
             if let snapshot = try? decoder.decode(Snapshot.self, from: data) {
@@ -109,7 +109,7 @@ final class DownloadQueue {
 
     func setDefaultFolder(_ value: String) {
         guard let key = storageKey else { return }
-        defaultFolder = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        defaultFolder = DSMClient.downloadFolder(value)
         UserDefaults.standard.set(defaultFolder, forKey: key + ".folder")
     }
 
@@ -156,8 +156,7 @@ final class DownloadQueue {
                 return
             }
             attemptedCreate = true
-            let folder = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-            try await client.createDownload(value, destination: folder.isEmpty ? nil : folder, in: session)
+            try await client.createDownload(value, destination: destination, in: session)
             showDestination = false
             pending = Pending(linkDigest: linkDigest, previousIDs: Set(before.map(\.id)))
             persist()

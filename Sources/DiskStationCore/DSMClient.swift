@@ -282,9 +282,19 @@ extension DSMClient {
         return list.tasks
     }
 
+    public static func downloadFolder(_ input: String) -> String {
+        let path = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Only a blank entry selects DSM's default. Keep an explicit root invalid.
+        return folder.isEmpty ? path : folder
+    }
+
     public func createDownload(_ uri: String, destination: String? = nil, in session: DownloadSession) async throws {
         var fields = [("uri", uri)]
-        if let destination { fields.append(("destination", destination)) }
+        if let destination {
+            let folder = Self.downloadFolder(destination)
+            if !folder.isEmpty { fields.append(("destination", folder)) }
+        }
         let _: Response<Empty> = try await downloadRequest("create", fields: fields, in: session)
     }
 

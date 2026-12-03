@@ -21,6 +21,7 @@ struct DiskStationPanel: View {
     @AppStorage("dsmAccount") private var account = ""
     @AppStorage("diskStationMAC") private var macAddress = ""
     @AppStorage("wakeBroadcast") private var broadcastAddress = "255.255.255.255"
+    @AppStorage("automaticWakeBroadcast") private var automaticBroadcast = true
     @FocusState private var serverFocused: Bool
     @State private var localNetworkAccess = LocalNetworkAccess.checking
     @State private var accessCheck = 0
@@ -288,16 +289,24 @@ struct DiskStationPanel: View {
                 field("MAC address") {
                     TextField("MAC address", text: $macAddress, prompt: Text("AA:BB:CC:DD:EE:FF"))
                 }
-                field("Broadcast IPv4") {
-                    TextField("Broadcast IPv4", text: $broadcastAddress)
+                Picker("Broadcast address", selection: $automaticBroadcast) {
+                    Text("Automatic").tag(true)
+                    Text("Manual").tag(false)
+                }
+                if !automaticBroadcast {
+                    field("Broadcast IPv4") {
+                        TextField("Broadcast IPv4", text: $broadcastAddress)
+                    }
                 }
             }
             if localNetworkAccess == .unavailable && (editingWake || !macAddress.isEmpty) {
                 localNetworkControls
             } else if !macAddress.isEmpty && !connection.waitingForWake {
                 Button("Wake DiskStation", systemImage: "bolt.fill") {
-                    connection.wake(macAddress: macAddress, broadcastAddress: broadcastAddress, server: statusServer)
-                    if connection.wakeError == nil { editingWake = false }
+                    Task {
+                        await connection.wake(macAddress: macAddress, broadcastAddress: automaticBroadcast ? nil : broadcastAddress, server: statusServer)
+                        if connection.wakeError == nil { editingWake = false }
+                    }
                 }
                 .primaryActionStyle()
                 .disabled(localNetworkAccess != .available)

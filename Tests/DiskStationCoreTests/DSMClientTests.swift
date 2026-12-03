@@ -50,7 +50,7 @@ final class DSMClientTests: XCTestCase {
         }
         let server = try XCTUnwrap(URL(string: "https://nas.example.net"))
         let session = try await client.connectDownloads(server: server, account: "me", password: "test", code: "")
-        try await client.createDownload(link, destination: "Downloads/Incoming Files", in: session)
+        try await client.createDownload(link, destination: "/Downloads/Incoming Files/", in: session)
         let tasks = try await client.downloadTasks(in: session)
         let task = try XCTUnwrap(tasks.first)
         XCTAssertEqual(task.status, "finished")

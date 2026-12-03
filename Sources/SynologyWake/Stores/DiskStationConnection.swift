@@ -10,6 +10,7 @@ final class DiskStationConnection {
     private var session: DSMClient.Session?
     private var passwordDraft: (login: DSMKeychain.Login, value: String)?
 
+    private var wakeAttempt = UUID()
     private var wakeMonitor: Task<Void, Never>?
     private(set) var waitingForWake = false
     private(set) var codeLogin: DSMKeychain.Login?
@@ -112,6 +113,7 @@ final class DiskStationConnection {
     }
 
     func clearWakeFeedback() {
+        wakeAttempt = UUID()
         wakeMonitor?.cancel()
         wakeMonitor = nil
         waitingForWake = false
@@ -119,13 +121,25 @@ final class DiskStationConnection {
         wakeError = nil
     }
 
-    func wake(macAddress: String, broadcastAddress: String, server: URL?) {
+    func wake(macAddress: String, broadcastAddress: String?, server: URL?) async {
+        guard !waitingForWake else { return }
         clearWakeFeedback()
+        let attempt = wakeAttempt
         do {
-            try WakeOnLAN.send(macAddress: macAddress, broadcastAddress: broadcastAddress)
-            wakeStatus = "Wake packet sent at \(Date.now.formatted(date: .omitted, time: .standard))."
-            guard let server else { return }
             waitingForWake = true
+            wakeStatus = "Preparing wake packet…"
+            let destination: String
+            if let broadcastAddress {
+                destination = broadcastAddress
+            } else {
+                destination = try await Task.detached {
+                    try WakeOnLAN.automaticBroadcast(for: server?.host())
+                }.value
+            }
+            guard attempt == wakeAttempt else { return }
+            try WakeOnLAN.send(macAddress: macAddress, broadcastAddress: destination)
+            wakeStatus = "Wake packet sent at \(Date.now.formatted(date: .omitted, time: .standard))."
+            guard let server else { waitingForWake = false; return }
             wakeStatus = "Wake packet sent. Waiting for DiskStation…"
             wakeMonitor = Task {
                 let clock = ContinuousClock()
@@ -146,6 +160,9 @@ final class DiskStationConnection {
                 waitingForWake = false
             }
         } catch {
+            guard attempt == wakeAttempt else { return }
+            waitingForWake = false
+            wakeStatus = nil
             wakeError = error.localizedDescription
         }
     }

@@ -11,6 +11,14 @@ final class WakeOnLANTests: XCTestCase {
         }
     }
 
+    func testBroadcastUsesInterfaceMaskAndRequiresLocalPeer() {
+        let subnet = WakeOnLAN.Subnet(local: 0xC0A80181, mask: 0xFFFFFFC0)
+        XCTAssertEqual(subnet.broadcast(for: 0xC0A80190), "192.168.1.191")
+        XCTAssertEqual(subnet.broadcast(for: nil), "192.168.1.191")
+        XCTAssertNil(subnet.broadcast(for: 0xC0A80102))
+        XCTAssertNil(WakeOnLAN.Subnet(local: 0xC0A80181, mask: 0xFFFFFFFE).broadcast(for: nil))
+    }
+
     func testRejectsMalformedNetworkSettings() {
         for input in ["", "AA:BB:CC:DD:EE", "AA:BB-CC:DD:EE:FF", "AABBCCDDEEFG"] {
             XCTAssertThrowsError(try WakeOnLAN.magicPacket(for: input))

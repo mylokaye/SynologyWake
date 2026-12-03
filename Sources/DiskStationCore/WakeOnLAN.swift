@@ -6,13 +6,21 @@ import Glibc
 #endif
 
 public enum WakeOnLAN {
+    #if canImport(Darwin)
+    static let udpSocketType = SOCK_DGRAM
+    #else
+    static let udpSocketType = Int32(SOCK_DGRAM.rawValue)
+    #endif
+
     public enum WakeError: LocalizedError {
-        case invalidMAC, invalidAddress, sendFailed(Int32)
+        case invalidMAC, invalidAddress, unknownSubnet, sendFailed(Int32)
 
         public var errorDescription: String? {
             switch self {
             case .invalidMAC:
                 return "Enter a MAC address such as AA:BB:CC:DD:EE:FF."
+            case .unknownSubnet:
+                return "Couldn’t determine the DiskStation’s local broadcast address. Choose Manual in Wake settings."
             case .invalidAddress:
                 return "Enter an IPv4 broadcast address such as 255.255.255.255."
             case .sendFailed(let code):
@@ -56,12 +64,7 @@ public enum WakeOnLAN {
             throw WakeError.invalidAddress
         }
 
-        #if canImport(Darwin)
-        let socketType = SOCK_DGRAM
-        #else
-        let socketType = Int32(SOCK_DGRAM.rawValue)
-        #endif
-        let descriptor = socket(AF_INET, socketType, 0)
+        let descriptor = socket(AF_INET, udpSocketType, 0)
         guard descriptor >= 0 else { throw WakeError.sendFailed(errno) }
         defer { close(descriptor) }
 
